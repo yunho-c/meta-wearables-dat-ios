@@ -1,0 +1,366 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+import MWDATCamera
+import MWDATCore
+import Observation
+import SwiftUI
+import Vision
+
+enum StreamingStatus {
+  case streaming
+  case waiting
+  case stopped
+}
+
+struct DetectedTextItem: Identifiable, Equatable {
+  let id: UUID
+  let text: String
+  let confidence: Float
+  let boundingBox: CGRect
+  let timestamp: Date
+
+  init(id: UUID = UUID(), text: String, confidence: Float, boundingBox: CGRect, timestamp: Date) {
+    self.id = id
+    self.text = text
+    self.confidence = confidence
+    self.boundingBox = boundingBox
+    self.timestamp = timestamp
+  }
+}
+
+struct SceneTextDetectionResult: Equatable {
+  let items: [DetectedTextItem]
+  let sourceImageSize: CGSize
+  let createdAt: Date
+}
+
+protocol SceneTextRecognizing: Sendable {
+  func recognizeText(
+    in cgImage: CGImage,
+    orientation: CGImagePropertyOrientation,
+    sourceImageSize: CGSize
+  ) async throws -> SceneTextDetectionResult
+}
+
+protocol SceneTextResultSink: Sendable {
+  func publish(_ result: SceneTextDetectionResult) async
+}
+
+actor VisionSceneTextRecognizer: SceneTextRecognizing {
+  func recognizeText(
+    in cgImage: CGImage,
+    orientation: CGImagePropertyOrientation,
+    sourceImageSize: CGSize
+  ) async throws -> SceneTextDetectionResult {
+    try Task.checkCancellation()
+
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .fast
+    request.usesLanguageCorrection = false
+    request.minimumTextHeight = 0.02
+
+    let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation)
+    try handler.perform([request])
+    try Task.checkCancellation()
+
+    let now = Date()
+    let items = (request.results ?? []).compactMap { observation -> DetectedTextItem? in
+      guard let candidate = observation.topCandidates(1).first else { return nil }
+      let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !text.isEmpty else { return nil }
+
+      return DetectedTextItem(
+        text: text,
+        confidence: candidate.confidence,
+        boundingBox: observation.boundingBox,
+        timestamp: now
+      )
+    }
+
+    return SceneTextDetectionResult(
+      items: items,
+      sourceImageSize: sourceImageSize,
+      createdAt: now
+    )
+  }
+}
+
+/// ViewModel for video streaming UI. Delegates device management to DeviceSessionManager.
+@Observable
+@MainActor
+final class StreamSessionViewModel {
+  // MARK: - State
+
+  var currentVideoFrame: UIImage?
+  var hasReceivedFirstFrame: Bool = false
+  var streamingStatus: StreamingStatus = .stopped
+  var showError: Bool = false
+  var errorMessage: String = ""
+  var requiresDATAppUpdate: Bool = false
+
+  var detectedTextItems: [DetectedTextItem] = []
+  var isTextDetectionEnabled: Bool = true
+  var isDetectingText: Bool = false
+  var ocrErrorMessage: String?
+
+  var latestDetectedText: String {
+    detectedTextItems.map(\.text).joined(separator: "\n")
+  }
+
+  var hasActiveDevice: Bool { sessionManager.hasActiveDevice }
+  var isDeviceSessionReady: Bool { sessionManager.isReady }
+
+  var isStreaming: Bool { streamingStatus != .stopped }
+
+  // MARK: - Private
+
+  private let sessionManager: DeviceSessionManager
+  private let wearables: WearablesInterface
+  private let textRecognizer: any SceneTextRecognizing
+  private let resultSink: (any SceneTextResultSink)?
+  private var stream: MWDATCamera.Stream?
+
+  private var stateListenerToken: AnyListenerToken?
+  private var videoFrameListenerToken: AnyListenerToken?
+  private var errorListenerToken: AnyListenerToken?
+  @ObservationIgnored private var textDetectionTask: Task<Void, Never>?
+  private var lastTextDetectionAt: Date = .distantPast
+  private let textDetectionInterval: TimeInterval = 0.65
+
+  // MARK: - Init
+
+  init(
+    wearables: WearablesInterface,
+    textRecognizer: any SceneTextRecognizing = VisionSceneTextRecognizer(),
+    resultSink: (any SceneTextResultSink)? = nil
+  ) {
+    self.wearables = wearables
+    self.sessionManager = DeviceSessionManager(wearables: wearables)
+    self.textRecognizer = textRecognizer
+    self.resultSink = resultSink
+  }
+
+  // MARK: - Public API
+
+  func handleStartStreaming() async {
+    let permission = Permission.camera
+    do {
+      var status = try await wearables.checkPermissionStatus(permission)
+      if status != .granted {
+        status = try await wearables.requestPermission(permission)
+      }
+      guard status == .granted else {
+        showError("Permission denied")
+        return
+      }
+      await startSession()
+    } catch {
+      showError("Permission error: \(error.description)")
+    }
+  }
+
+  func stopSession() async {
+    guard let activeStream = stream else { return }
+    stream = nil
+    clearListeners()
+    streamingStatus = .stopped
+    currentVideoFrame = nil
+    hasReceivedFirstFrame = false
+    clearTextDetection()
+    await activeStream.stop()
+  }
+
+  /// Stops both the stream and the underlying device session. Call in test tearDown.
+  func endSession() {
+    stream = nil
+    clearListeners()
+    streamingStatus = .stopped
+    currentVideoFrame = nil
+    hasReceivedFirstFrame = false
+    clearTextDetection()
+    sessionManager.cleanup()
+  }
+
+  func dismissError() {
+    showError = false
+    errorMessage = ""
+  }
+
+  func setTextDetectionEnabled(_ enabled: Bool) {
+    isTextDetectionEnabled = enabled
+    if !enabled {
+      clearTextDetection()
+    }
+  }
+
+  // MARK: - Private
+
+  private func startSession() async {
+    let deviceSession: DeviceSession
+    do {
+      deviceSession = try await sessionManager.getSession()
+      requiresDATAppUpdate = false
+    } catch DeviceSessionError.datAppOnTheGlassesUpdateRequired {
+      requiresDATAppUpdate = true
+      showError(DeviceSessionError.datAppOnTheGlassesUpdateRequired.localizedDescription)
+      return
+    } catch {
+      showError("Failed to start session: \(error.localizedDescription)")
+      return
+    }
+
+    guard deviceSession.state == .started else {
+      showError("Device session is not ready. Please try again.")
+      return
+    }
+
+    let config = StreamConfiguration(
+      videoCodec: VideoCodec.raw,
+      resolution: StreamingResolution.low,
+      frameRate: 24
+    )
+
+    guard let newStream = try? deviceSession.addStream(config: config) else { return }
+    stream = newStream
+    streamingStatus = .waiting
+    setupListeners(for: newStream)
+    await newStream.start()
+  }
+
+  private func setupListeners(for stream: MWDATCamera.Stream) {
+    stateListenerToken = stream.statePublisher.listen { [weak self] state in
+      Task { @MainActor in self?.handleStateChange(state) }
+    }
+
+    videoFrameListenerToken = stream.videoFramePublisher.listen { [weak self] frame in
+      Task { @MainActor in self?.handleVideoFrame(frame) }
+    }
+
+    errorListenerToken = stream.errorPublisher.listen { [weak self] error in
+      Task { @MainActor in self?.handleError(error) }
+    }
+  }
+
+  private func clearListeners() {
+    stateListenerToken = nil
+    videoFrameListenerToken = nil
+    errorListenerToken = nil
+  }
+
+  private func handleStateChange(_ state: StreamState) {
+    switch state {
+    case .stopped:
+      currentVideoFrame = nil
+      streamingStatus = .stopped
+      clearTextDetection()
+    case .waitingForDevice, .starting, .stopping, .paused:
+      streamingStatus = .waiting
+    case .streaming:
+      streamingStatus = .streaming
+    }
+  }
+
+  private func handleVideoFrame(_ frame: VideoFrame) {
+    if let image = frame.makeUIImage() {
+      currentVideoFrame = image
+      if !hasReceivedFirstFrame {
+        hasReceivedFirstFrame = true
+      }
+      scheduleTextDetection(for: image)
+    }
+  }
+
+  private func handleError(_ error: StreamError) {
+    let message = error.localizedDescription
+    if message != errorMessage {
+      showError(message)
+    }
+  }
+
+  private func showError(_ message: String) {
+    errorMessage = message
+    showError = true
+  }
+
+  private func scheduleTextDetection(for image: UIImage) {
+    guard isTextDetectionEnabled else { return }
+    guard !isDetectingText else { return }
+    guard let cgImage = image.cgImage else { return }
+
+    let now = Date()
+    guard now.timeIntervalSince(lastTextDetectionAt) >= textDetectionInterval else { return }
+    lastTextDetectionAt = now
+    isDetectingText = true
+
+    let orientation = CGImagePropertyOrientation(image.imageOrientation)
+    let sourceSize = image.size
+    let recognizer = textRecognizer
+    let sink = resultSink
+
+    textDetectionTask = Task { [weak self] in
+      do {
+        let result = try await recognizer.recognizeText(
+          in: cgImage,
+          orientation: orientation,
+          sourceImageSize: sourceSize
+        )
+        await sink?.publish(result)
+        guard !Task.isCancelled else { return }
+        await MainActor.run {
+          self?.detectedTextItems = result.items
+          self?.ocrErrorMessage = nil
+          self?.isDetectingText = false
+        }
+      } catch is CancellationError {
+        await MainActor.run {
+          self?.isDetectingText = false
+        }
+      } catch {
+        await MainActor.run {
+          self?.ocrErrorMessage = error.localizedDescription
+          self?.isDetectingText = false
+        }
+      }
+    }
+  }
+
+  private func clearTextDetection() {
+    textDetectionTask?.cancel()
+    textDetectionTask = nil
+    isDetectingText = false
+    detectedTextItems = []
+    ocrErrorMessage = nil
+  }
+
+}
+
+private extension CGImagePropertyOrientation {
+  init(_ orientation: UIImage.Orientation) {
+    switch orientation {
+    case .up:
+      self = .up
+    case .down:
+      self = .down
+    case .left:
+      self = .left
+    case .right:
+      self = .right
+    case .upMirrored:
+      self = .upMirrored
+    case .downMirrored:
+      self = .downMirrored
+    case .leftMirrored:
+      self = .leftMirrored
+    case .rightMirrored:
+      self = .rightMirrored
+    @unknown default:
+      self = .up
+    }
+  }
+}

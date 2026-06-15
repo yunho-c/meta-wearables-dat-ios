@@ -21,6 +21,12 @@ For help, discussion about best practices or to suggest feature ideas visit our 
 
 See the [changelog](CHANGELOG.md) for the latest updates.
 
+## Sample apps
+
+- `samples/CameraAccess` — camera streaming and photo capture
+- `samples/DisplayAccess` — display capability and on-glasses UI
+- `samples/SceneTextDetection` — live scene text detection from glasses camera frames
+
 ## Including the SDK in your project
 
 The easiest way to add the SDK to your project is by using Swift Package Manager.
