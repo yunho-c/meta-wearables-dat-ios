@@ -17,6 +17,7 @@ import SwiftUI
 struct CircleButton: View {
   let icon: String
   let text: String?
+  var isDisabled: Bool = false
   let action: () -> Void
 
   var body: some View {
@@ -35,7 +36,9 @@ struct CircleButton: View {
     }
     .foregroundStyle(.black)
     .frame(width: 56, height: 56)
-    .background(.white)
+    .background(isDisabled ? .white.opacity(0.55) : .white)
     .clipShape(Circle())
+    .opacity(isDisabled ? 0.65 : 1)
+    .disabled(isDisabled)
   }
 }

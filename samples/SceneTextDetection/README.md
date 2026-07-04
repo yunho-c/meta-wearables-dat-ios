@@ -10,6 +10,7 @@ A sample iOS application demonstrating scene text detection with the Meta Wearab
 - Highlight recognized text with live bounding boxes
 - Show a transient list of recognized strings and confidence values
 - Toggle OCR while keeping the camera stream active
+- Read the current OCR result aloud with on-device text-to-speech
 - Open firmware and glasses app update flows when required
 
 ## Prerequisites
@@ -39,6 +40,7 @@ A sample iOS application demonstrating scene text detection with the Meta Wearab
 1. Use the on-screen controls to:
    - Stop detection
    - Toggle OCR on and off
+   - Read the current detected text aloud
    - Review detected text in the results panel
    - Disconnect from the device
 1. If a firmware update is required, tap "Update firmware" from the connection screen.
@@ -49,6 +51,7 @@ A sample iOS application demonstrating scene text detection with the Meta Wearab
 - `DeviceSessionManager` owns DAT device session lifecycle and availability monitoring.
 - `StreamSessionViewModel` owns camera streaming state and sends eligible frames to the OCR pipeline.
 - `VisionSceneTextRecognizer` runs Vision text recognition off the UI update path.
+- `AVFoundationSceneTextSpeaker` wraps `AVSpeechSynthesizer` so the sample can speak recognized text without sending OCR results off device.
 - `DetectedTextItem` and `SceneTextDetectionResult` model OCR output for the iPhone UI and future Display output hooks.
 - `StreamView` renders the live frame, maps normalized Vision bounding boxes onto the aspect-fill preview, and shows transient OCR results.
 

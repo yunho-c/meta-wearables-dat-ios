@@ -266,6 +266,75 @@ final class ViewModelIntegrationTests: XCTestCase {
 
     XCTAssertEqual(filtered.items.map(\.text), ["OPEN", "7", "S4LE"])
   }
+
+  func testSpeakLatestDetectedTextUsesCurrentDetectedText() {
+    let speaker = FakeSceneTextSpeaker()
+    let viewModel = StreamSessionViewModel(wearables: Wearables.shared, textSpeaker: speaker)
+    self.viewModel = viewModel
+    let now = Date()
+
+    viewModel.detectedTextItems = [
+      DetectedTextItem(
+        text: "OPEN",
+        confidence: 0.91,
+        boundingBox: CGRect(x: 0.2, y: 0.3, width: 0.4, height: 0.1),
+        timestamp: now
+      ),
+      DetectedTextItem(
+        text: "EXIT",
+        confidence: 0.87,
+        boundingBox: CGRect(x: 0.1, y: 0.4, width: 0.3, height: 0.1),
+        timestamp: now
+      ),
+    ]
+
+    viewModel.speakLatestDetectedText()
+
+    XCTAssertEqual(speaker.spokenTexts, ["OPEN. EXIT"])
+    XCTAssertTrue(viewModel.isSpeakingDetectedText)
+  }
+
+  func testToggleSpeakingDetectedTextStopsActiveSpeech() {
+    let speaker = FakeSceneTextSpeaker()
+    let viewModel = StreamSessionViewModel(wearables: Wearables.shared, textSpeaker: speaker)
+    self.viewModel = viewModel
+    viewModel.detectedTextItems = [
+      DetectedTextItem(
+        text: "OPEN",
+        confidence: 0.91,
+        boundingBox: CGRect(x: 0.2, y: 0.3, width: 0.4, height: 0.1),
+        timestamp: Date()
+      )
+    ]
+
+    viewModel.toggleSpeakingDetectedText()
+    viewModel.toggleSpeakingDetectedText()
+
+    XCTAssertEqual(speaker.spokenTexts, ["OPEN"])
+    XCTAssertEqual(speaker.stopCount, 1)
+    XCTAssertFalse(viewModel.isSpeakingDetectedText)
+  }
+
+  func testDisablingTextDetectionStopsSpeechAndClearsSpeakableText() {
+    let speaker = FakeSceneTextSpeaker()
+    let viewModel = StreamSessionViewModel(wearables: Wearables.shared, textSpeaker: speaker)
+    self.viewModel = viewModel
+    viewModel.detectedTextItems = [
+      DetectedTextItem(
+        text: "OPEN",
+        confidence: 0.91,
+        boundingBox: CGRect(x: 0.2, y: 0.3, width: 0.4, height: 0.1),
+        timestamp: Date()
+      )
+    ]
+
+    viewModel.speakLatestDetectedText()
+    viewModel.setTextDetectionEnabled(false)
+
+    XCTAssertEqual(speaker.stopCount, 1)
+    XCTAssertFalse(viewModel.canSpeakDetectedText)
+    XCTAssertFalse(viewModel.isSpeakingDetectedText)
+  }
 }
 
 // MARK: - Test Helpers
@@ -340,5 +409,26 @@ private actor FakeSceneTextRecognizer: SceneTextRecognizing {
 
   func callCount() -> Int {
     calls
+  }
+}
+
+@MainActor
+private final class FakeSceneTextSpeaker: SceneTextSpeaking {
+  private(set) var isSpeaking = false
+  private(set) var spokenTexts: [String] = []
+  private(set) var stopCount = 0
+  var onSpeakingStateChanged: ((Bool) -> Void)?
+
+  func speak(_ text: String) {
+    spokenTexts.append(text)
+    isSpeaking = true
+    onSpeakingStateChanged?(true)
+  }
+
+  func stop() {
+    guard isSpeaking else { return }
+    stopCount += 1
+    isSpeaking = false
+    onSpeakingStateChanged?(false)
   }
 }

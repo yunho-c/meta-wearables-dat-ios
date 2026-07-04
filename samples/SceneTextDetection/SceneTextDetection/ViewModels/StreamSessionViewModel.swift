@@ -6,6 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+import AVFoundation
 import MWDATCamera
 import MWDATCore
 import Observation
@@ -75,6 +76,70 @@ protocol SceneTextResultSink: Sendable {
   func publish(_ result: SceneTextDetectionResult) async
 }
 
+@MainActor
+protocol SceneTextSpeaking: AnyObject {
+  var isSpeaking: Bool { get }
+  var onSpeakingStateChanged: ((Bool) -> Void)? { get set }
+
+  func speak(_ text: String)
+  func stop()
+}
+
+@MainActor
+final class AVFoundationSceneTextSpeaker: NSObject, SceneTextSpeaking, AVSpeechSynthesizerDelegate {
+  private let synthesizer = AVSpeechSynthesizer()
+
+  var onSpeakingStateChanged: ((Bool) -> Void)?
+
+  var isSpeaking: Bool {
+    synthesizer.isSpeaking
+  }
+
+  override init() {
+    super.init()
+    synthesizer.delegate = self
+  }
+
+  func speak(_ text: String) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+
+    stop()
+
+    let utterance = AVSpeechUtterance(string: trimmed)
+    utterance.voice = AVSpeechSynthesisVoice(language: Locale.current.identifier)
+      ?? AVSpeechSynthesisVoice(language: "en-US")
+    utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+    synthesizer.speak(utterance)
+    onSpeakingStateChanged?(true)
+  }
+
+  func stop() {
+    if synthesizer.isSpeaking || synthesizer.isPaused {
+      synthesizer.stopSpeaking(at: .immediate)
+    }
+    onSpeakingStateChanged?(false)
+  }
+
+  nonisolated func speechSynthesizer(
+    _ synthesizer: AVSpeechSynthesizer,
+    didFinish utterance: AVSpeechUtterance
+  ) {
+    Task { @MainActor [weak self] in
+      self?.onSpeakingStateChanged?(false)
+    }
+  }
+
+  nonisolated func speechSynthesizer(
+    _ synthesizer: AVSpeechSynthesizer,
+    didCancel utterance: AVSpeechUtterance
+  ) {
+    Task { @MainActor [weak self] in
+      self?.onSpeakingStateChanged?(false)
+    }
+  }
+}
+
 actor VisionSceneTextRecognizer: SceneTextRecognizing {
   func recognizeText(
     in cgImage: CGImage,
@@ -131,9 +196,18 @@ final class StreamSessionViewModel {
   var isTextDetectionEnabled: Bool = true
   var isDetectingText: Bool = false
   var ocrErrorMessage: String?
+  var isSpeakingDetectedText: Bool = false
 
   var latestDetectedText: String {
     detectedTextItems.map(\.text).joined(separator: "\n")
+  }
+
+  var latestSpeakableDetectedText: String {
+    detectedTextItems.map(\.text).joined(separator: ". ")
+  }
+
+  var canSpeakDetectedText: Bool {
+    !latestSpeakableDetectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
   var hasActiveDevice: Bool { sessionManager.hasActiveDevice }
@@ -147,6 +221,7 @@ final class StreamSessionViewModel {
   private let wearables: WearablesInterface
   private let textRecognizer: any SceneTextRecognizing
   private let resultSink: (any SceneTextResultSink)?
+  private let textSpeaker: any SceneTextSpeaking
   private var stream: MWDATCamera.Stream?
 
   private var stateListenerToken: AnyListenerToken?
@@ -161,12 +236,17 @@ final class StreamSessionViewModel {
   init(
     wearables: WearablesInterface,
     textRecognizer: any SceneTextRecognizing = VisionSceneTextRecognizer(),
-    resultSink: (any SceneTextResultSink)? = nil
+    resultSink: (any SceneTextResultSink)? = nil,
+    textSpeaker: (any SceneTextSpeaking)? = nil
   ) {
     self.wearables = wearables
     self.sessionManager = DeviceSessionManager(wearables: wearables)
     self.textRecognizer = textRecognizer
     self.resultSink = resultSink
+    self.textSpeaker = textSpeaker ?? AVFoundationSceneTextSpeaker()
+    self.textSpeaker.onSpeakingStateChanged = { [weak self] isSpeaking in
+      self?.isSpeakingDetectedText = isSpeaking
+    }
   }
 
   // MARK: - Public API
@@ -219,6 +299,25 @@ final class StreamSessionViewModel {
     isTextDetectionEnabled = enabled
     if !enabled {
       clearTextDetection()
+    }
+  }
+
+  func speakLatestDetectedText() {
+    guard canSpeakDetectedText else { return }
+    textSpeaker.speak(latestSpeakableDetectedText)
+    isSpeakingDetectedText = textSpeaker.isSpeaking
+  }
+
+  func stopSpeakingDetectedText() {
+    textSpeaker.stop()
+    isSpeakingDetectedText = false
+  }
+
+  func toggleSpeakingDetectedText() {
+    if isSpeakingDetectedText {
+      stopSpeakingDetectedText()
+    } else {
+      speakLatestDetectedText()
     }
   }
 
@@ -359,6 +458,7 @@ final class StreamSessionViewModel {
     isDetectingText = false
     detectedTextItems = []
     ocrErrorMessage = nil
+    stopSpeakingDetectedText()
   }
 
 }

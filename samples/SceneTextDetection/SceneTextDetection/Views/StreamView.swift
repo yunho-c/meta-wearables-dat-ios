@@ -233,6 +233,15 @@ struct ControlsView: View {
         viewModel.setTextDetectionEnabled(!viewModel.isTextDetectionEnabled)
       }
       .accessibilityIdentifier("toggle_text_detection_button")
+
+      CircleButton(
+        icon: viewModel.isSpeakingDetectedText ? "speaker.slash.fill" : "speaker.wave.2.fill",
+        text: viewModel.isSpeakingDetectedText ? "Stop" : "Read",
+        isDisabled: !viewModel.canSpeakDetectedText && !viewModel.isSpeakingDetectedText
+      ) {
+        viewModel.toggleSpeakingDetectedText()
+      }
+      .accessibilityIdentifier("read_detected_text_button")
     }
   }
 }
