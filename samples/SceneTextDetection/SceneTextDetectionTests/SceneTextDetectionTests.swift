@@ -216,6 +216,56 @@ final class ViewModelIntegrationTests: XCTestCase {
     let callCount = await recognizer.callCount()
     XCTAssertEqual(callCount, 0)
   }
+
+  func testTextRecognitionQualityFilterDropsNoisyCandidates() {
+    let now = Date()
+    let result = SceneTextDetectionResult(
+      items: [
+        DetectedTextItem(
+          text: "OPEN",
+          confidence: 0.91,
+          boundingBox: CGRect(x: 0.2, y: 0.3, width: 0.4, height: 0.1),
+          timestamp: now
+        ),
+        DetectedTextItem(
+          text: "7",
+          confidence: 0.83,
+          boundingBox: CGRect(x: 0.1, y: 0.1, width: 0.1, height: 0.1),
+          timestamp: now
+        ),
+        DetectedTextItem(
+          text: "S4LE",
+          confidence: 0.52,
+          boundingBox: CGRect(x: 0.4, y: 0.2, width: 0.2, height: 0.08),
+          timestamp: now
+        ),
+        DetectedTextItem(
+          text: "EXIT",
+          confidence: 0.41,
+          boundingBox: CGRect(x: 0.1, y: 0.4, width: 0.4, height: 0.1),
+          timestamp: now
+        ),
+        DetectedTextItem(
+          text: "•",
+          confidence: 0.95,
+          boundingBox: CGRect(x: 0.3, y: 0.2, width: 0.05, height: 0.05),
+          timestamp: now
+        ),
+        DetectedTextItem(
+          text: "X",
+          confidence: 0.99,
+          boundingBox: CGRect(x: 0.6, y: 0.3, width: 0.05, height: 0.05),
+          timestamp: now
+        ),
+      ],
+      sourceImageSize: CGSize(width: 360, height: 640),
+      createdAt: now
+    )
+
+    let filtered = result.filteredForRecognitionQuality()
+
+    XCTAssertEqual(filtered.items.map(\.text), ["OPEN", "7", "S4LE"])
+  }
 }
 
 // MARK: - Test Helpers

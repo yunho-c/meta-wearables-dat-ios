@@ -38,6 +38,29 @@ struct SceneTextDetectionResult: Equatable {
   let items: [DetectedTextItem]
   let sourceImageSize: CGSize
   let createdAt: Date
+
+  func filteredForRecognitionQuality(
+    minimumConfidence: Float = SceneTextRecognitionTuning.minimumCandidateConfidence,
+    maximumItemCount: Int = SceneTextRecognitionTuning.maximumRecognizedItems
+  ) -> SceneTextDetectionResult {
+    let filteredItems = items
+      .filter { item in
+        item.confidence >= minimumConfidence && item.text.isLikelyReadableSceneText
+      }
+      .sorted { lhs, rhs in
+        if lhs.confidence != rhs.confidence {
+          return lhs.confidence > rhs.confidence
+        }
+        return lhs.boundingBox.area > rhs.boundingBox.area
+      }
+      .prefix(maximumItemCount)
+
+    return SceneTextDetectionResult(
+      items: Array(filteredItems),
+      sourceImageSize: sourceImageSize,
+      createdAt: createdAt
+    )
+  }
 }
 
 protocol SceneTextRecognizing: Sendable {
@@ -61,9 +84,9 @@ actor VisionSceneTextRecognizer: SceneTextRecognizing {
     try Task.checkCancellation()
 
     let request = VNRecognizeTextRequest()
-    request.recognitionLevel = .fast
-    request.usesLanguageCorrection = false
-    request.minimumTextHeight = 0.02
+    request.recognitionLevel = .accurate
+    request.usesLanguageCorrection = true
+    request.minimumTextHeight = SceneTextRecognitionTuning.minimumTextHeight
 
     let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation)
     try handler.perform([request])
@@ -87,7 +110,7 @@ actor VisionSceneTextRecognizer: SceneTextRecognizing {
       items: items,
       sourceImageSize: sourceImageSize,
       createdAt: now
-    )
+    ).filteredForRecognitionQuality()
   }
 }
 
@@ -309,7 +332,7 @@ final class StreamSessionViewModel {
           in: cgImage,
           orientation: orientation,
           sourceImageSize: sourceSize
-        )
+        ).filteredForRecognitionQuality()
         await sink?.publish(result)
         guard !Task.isCancelled else { return }
         await MainActor.run {
@@ -362,5 +385,33 @@ private extension CGImagePropertyOrientation {
     @unknown default:
       self = .up
     }
+  }
+}
+
+enum SceneTextRecognitionTuning {
+  static let minimumCandidateConfidence: Float = 0.48
+  static let minimumTextHeight: Float = 0.035
+  static let maximumRecognizedItems = 8
+}
+
+private extension CGRect {
+  var area: CGFloat {
+    width * height
+  }
+}
+
+private extension String {
+  var isLikelyReadableSceneText: Bool {
+    let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+
+    let hasLetterOrNumber = trimmed.rangeOfCharacter(from: .alphanumerics) != nil
+    guard hasLetterOrNumber else { return false }
+
+    if trimmed.count == 1 {
+      return trimmed.rangeOfCharacter(from: .letters) == nil
+    }
+
+    return true
   }
 }
